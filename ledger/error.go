@@ -49,6 +49,27 @@ const (
 	UtxoFailureOutsideForecast             = 18
 	UtxoFailureTooManyCollateralInputs     = 19
 	UtxoFailureNoCollateralInputs          = 20
+
+	ConwayUtxoFailureUtxosFailure                = 0
+	ConwayUtxoFailureBadInputsUtxo               = 1
+	ConwayUtxoFailureOutsideValidityIntervalUtxo = 2
+	ConwayUtxoFailureMaxTxSizeUtxo               = 3
+	ConwayUtxoFailureInputSetEmpty               = 4
+	ConwayUtxoFailureFeeTooSmallUtxo             = 5
+	ConwayUtxoFailureValueNotConservedUtxo       = 6
+	ConwayUtxoFailureWrongNetwork                = 7
+	ConwayUtxoFailureWrongNetworkWithdrawal      = 8
+	ConwayUtxoFailureOutputTooSmallUtxo          = 9
+	ConwayUtxoFailureOutputBootAddrAttrsTooBig   = 10
+	ConwayUtxoFailureOutputTooBigUtxo            = 11
+	ConwayUtxoFailureInsufficientCollateral      = 12
+	ConwayUtxoFailureScriptsNotPaidUtxo          = 13
+	ConwayUtxoFailureExUnitsTooBigUtxo           = 14
+	ConwayUtxoFailureCollateralContainsNonAda    = 15
+	ConwayUtxoFailureWrongNetworkInTxBody        = 16
+	ConwayUtxoFailureOutsideForecast             = 17
+	ConwayUtxoFailureTooManyCollateralInputs     = 18
+	ConwayUtxoFailureNoCollateralInputs          = 19
 )
 
 // Helper type to make the code a little cleaner
@@ -107,6 +128,7 @@ func (e *EraMismatch) Error() string {
 func NewTxSubmitErrorFromCbor(cborData []byte) (error, error) {
 	for _, newErrFunc := range []NewErrorFromCborFunc{
 		NewEraMismatchErrorFromCbor,
+		NewConwayTxValidationErrorFromCbor,
 		NewShelleyTxValidationErrorFromCbor,
 		// This should always be last in the list as a fallback
 		NewGenericErrorFromCbor,
@@ -117,6 +139,158 @@ func NewTxSubmitErrorFromCbor(cborData []byte) (error, error) {
 		}
 	}
 	return nil, errors.New("failed to parse error as any known types")
+}
+
+func NewConwayTxValidationErrorFromCbor(cborData []byte) (error, error) {
+	// Pre-check the era before attempting a full decode
+	var tmpEra struct {
+		cbor.StructAsArray
+		Inner struct {
+			cbor.StructAsArray
+			Era uint8
+		}
+	}
+	if _, err := cbor.Decode(cborData, &tmpEra); err != nil {
+		return nil, fmt.Errorf("ConwayTxValidationError pre-check failed: %w", err)
+	}
+	// This constructor is only for Conway and future eras
+	if tmpEra.Inner.Era < EraIdConway {
+		return nil, fmt.Errorf("not a Conway or later era error, found era %d", tmpEra.Inner.Era)
+	}
+
+	newErr := &ConwayTxValidationError{}
+	if _, err := cbor.Decode(cborData, newErr); err != nil {
+		return nil, err
+	}
+	return newErr, nil
+}
+
+// ConwayTxValidationError is the top-level error structure for the Conway era
+type ConwayTxValidationError struct {
+	Era uint8
+	Err ConwayApplyTxError
+}
+
+func (e *ConwayTxValidationError) UnmarshalCBOR(data []byte) error {
+	var tmpData struct {
+		cbor.StructAsArray
+		Inner struct {
+			cbor.StructAsArray
+			Era          uint8
+			ApplyTxError ConwayApplyTxError
+		}
+	}
+	if _, err := cbor.Decode(data, &tmpData); err != nil {
+		return err
+	}
+	e.Era = tmpData.Inner.Era
+	e.Err = tmpData.Inner.ApplyTxError
+	return nil
+}
+
+func (e *ConwayTxValidationError) Error() string {
+	return fmt.Sprintf(
+		"ConwayTxValidationError ShelleyBasedEra%s (%s)",
+		GetEraById(e.Era).Name,
+		e.Err.Error(),
+	)
+}
+
+type ConwayApplyTxError struct {
+	cbor.StructAsArray
+	Failures []error
+}
+
+func (e *ConwayApplyTxError) UnmarshalCBOR(data []byte) error {
+	var tmpData []cbor.RawMessage
+	if _, err := cbor.Decode(data, &tmpData); err != nil {
+		return err
+	}
+	for _, failure := range tmpData {
+		tmpFailure := []cbor.RawMessage{}
+		if _, err := cbor.Decode(failure, &tmpFailure); err != nil {
+			return err
+		}
+		failureType, err := cbor.DecodeIdFromList(failure)
+		if err != nil {
+			return err
+		}
+		var newErr error
+		switch failureType {
+		case ApplyTxErrorUtxowFailure:
+			errContainer := &ConwayUtxoFailure{}
+			if _, err := cbor.Decode(tmpFailure[1], errContainer); err != nil {
+				return err
+			}
+			newErr = errContainer
+		default:
+			if tmpErr, err := NewGenericErrorFromCbor(failure); err != nil {
+				return err
+			} else {
+				newErr = tmpErr
+			}
+		}
+		e.Failures = append(e.Failures, newErr)
+	}
+	return nil
+}
+
+func (e *ConwayApplyTxError) Error() string {
+	ret := "ApplyTxError (["
+	for idx, failure := range e.Failures {
+		ret = fmt.Sprintf("%s%s", ret, failure)
+		if idx < (len(e.Failures) - 1) {
+			ret = ret + ", "
+		}
+	}
+	ret = ret + "])"
+	return ret
+}
+
+// ConwayUtxoFailure decodes a UTXO predicate failure from the Conway era
+type ConwayUtxoFailure struct {
+	cbor.StructAsArray
+	Err error
+}
+
+func (e *ConwayUtxoFailure) UnmarshalCBOR(data []byte) error {
+	newErr, err := cbor.DecodeById(
+		data,
+		map[int]any{
+			ConwayUtxoFailureUtxosFailure:                &UtxosFailure{},
+			ConwayUtxoFailureBadInputsUtxo:               &BadInputsUtxo{},
+			ConwayUtxoFailureOutsideValidityIntervalUtxo: &OutsideValidityIntervalUtxo{},
+			ConwayUtxoFailureMaxTxSizeUtxo:               &MaxTxSizeUtxo{},
+			ConwayUtxoFailureInputSetEmpty:               &InputSetEmptyUtxo{},
+			ConwayUtxoFailureFeeTooSmallUtxo:             &FeeTooSmallUtxo{},
+			ConwayUtxoFailureValueNotConservedUtxo:       &ValueNotConservedUtxo{},
+			ConwayUtxoFailureWrongNetwork:                &WrongNetwork{},
+			ConwayUtxoFailureWrongNetworkWithdrawal:      &WrongNetworkWithdrawal{},
+			ConwayUtxoFailureOutputTooSmallUtxo:          &OutputTooSmallUtxo{},
+			ConwayUtxoFailureOutputBootAddrAttrsTooBig:   &OutputBootAddrAttrsTooBig{},
+			ConwayUtxoFailureOutputTooBigUtxo:            &OutputTooBigUtxo{},
+			ConwayUtxoFailureInsufficientCollateral:      &InsufficientCollateral{},
+			ConwayUtxoFailureScriptsNotPaidUtxo:          &ScriptsNotPaidUtxo{},
+			ConwayUtxoFailureExUnitsTooBigUtxo:           &ExUnitsTooBigUtxo{},
+			ConwayUtxoFailureCollateralContainsNonAda:    &CollateralContainsNonADA{},
+			ConwayUtxoFailureWrongNetworkInTxBody:        &WrongNetworkInTxBody{},
+			ConwayUtxoFailureOutsideForecast:             &OutsideForecast{},
+			ConwayUtxoFailureTooManyCollateralInputs:     &TooManyCollateralInputs{},
+			ConwayUtxoFailureNoCollateralInputs:          &NoCollateralInputs{},
+		},
+	)
+	if err != nil {
+		newErr, err = NewGenericErrorFromCbor(data)
+		if err != nil {
+			return fmt.Errorf("failed to parse ConwayUtxoFailure: %w", err)
+		}
+	}
+	e.Err = newErr.(error)
+	return nil
+}
+
+func (e *ConwayUtxoFailure) Error() string {
+	return e.Err.Error()
 }
 
 func NewShelleyTxValidationErrorFromCbor(cborData []byte) (error, error) {
